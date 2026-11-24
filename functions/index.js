@@ -1,32 +1,73 @@
-/**
- * Import function triggers from their respective submodules:
- *
- * const {onCall} = require("firebase-functions/v2/https");
- * const {onDocumentWritten} = require("firebase-functions/v2/firestore");
- *
- * See a full list of supported triggers at https://firebase.google.com/docs/functions
- */
+const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { initializeApp } = require("firebase-admin/app");
+const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 
-const {setGlobalOptions} = require("firebase-functions");
-const {onRequest} = require("firebase-functions/https");
-const logger = require("firebase-functions/logger");
+initializeApp();
+const db = getFirestore();
 
-// For cost control, you can set the maximum number of containers that can be
-// running at the same time. This helps mitigate the impact of unexpected
-// traffic spikes by instead downgrading performance. This limit is a
-// per-function limit. You can override the limit for each function using the
-// `maxInstances` option in the function's options, e.g.
-// `onRequest({ maxInstances: 5 }, (req, res) => { ... })`.
-// NOTE: setGlobalOptions does not apply to functions using the v1 API. V1
-// functions should each use functions.runWith({ maxInstances: 10 }) instead.
-// In the v1 API, each function can only serve one request per container, so
-// this will be the maximum concurrent request count.
-setGlobalOptions({ maxInstances: 10 });
+// CREATE TASK
+exports.createTask = onCall({ region: "asia-southeast1" }, async (request) => {
+  if (!request.auth) {
+    throw new HttpsError("unauthenticated", "Please login first.");
+  }
+  const uid = request.auth.uid;
+  const title = request.data.title;
 
-// Create and deploy your first functions
-// https://firebase.google.com/docs/functions/get-started
+  if (typeof title !== "string" || !title.trim() || title.trim().length > 100) {
+    throw new HttpsError("invalid-argument", "Task title must contain 1-100 characters.");
+  }
 
-// exports.helloWorld = onRequest((request, response) => {
-//   logger.info("Hello logs!", {structuredData: true});
-//   response.send("Hello from Firebase!");
-// });
+  const doc = await db.collection("tasks").add({
+    uid,
+    title: title.trim(),
+    completed: false,
+    createdAt: FieldValue.serverTimestamp()
+  });
+
+  return { success: true, message: "Task created successfully!", taskId: doc.id };
+});
+
+// TOGGLE TASK STATUS
+exports.toggleTask = onCall({ region: "asia-southeast1" }, async (request) => {
+  if (!request.auth) {
+    throw new HttpsError("unauthenticated", "Please login first.");
+  }
+  const uid = request.auth.uid;
+  const taskId = request.data.taskId;
+
+  if (typeof taskId !== "string" || !taskId.trim()) {
+    throw new HttpsError("invalid-argument", "Invalid task ID.");
+  }
+
+  const ref = db.collection("tasks").doc(taskId);
+  const doc = await ref.get();
+  if (!doc.exists || doc.data().uid !== uid) {
+    throw new HttpsError("not-found", "Task not found.");
+  }
+
+  const newStatus = !doc.data().completed;
+  await ref.update({ completed: newStatus });
+  return { success: true, completed: newStatus };
+});
+
+// DELETE TASK
+exports.deleteTask = onCall({ region: "asia-southeast1" }, async (request) => {
+  if (!request.auth) {
+    throw new HttpsError("unauthenticated", "Please login first.");
+  }
+  const uid = request.auth.uid;
+  const taskId = request.data.taskId;
+
+  if (typeof taskId !== "string" || !taskId.trim()) {
+    throw new HttpsError("invalid-argument", "Invalid task ID.");
+  }
+
+  const ref = db.collection("tasks").doc(taskId);
+  const doc = await ref.get();
+  if (!doc.exists || doc.data().uid !== uid) {
+    throw new HttpsError("not-found", "Task not found.");
+  }
+
+  await ref.delete();
+  return { success: true, message: "Task deleted successfully!" };
+});
