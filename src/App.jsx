@@ -15,7 +15,7 @@ function App() {
     });
   }, []);
 
-  if (loading) return <h2>Loading...</h2>;
+  if (loading) return <div className="splash"><span className="spinner" /></div>;
 
   return user ? <Dashboard user={user} /> : <Login />;
 }

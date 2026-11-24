@@ -6,7 +6,7 @@ import { getFunctions } from "firebase/functions";
 const firebaseConfig = {
   apiKey: "AIzaSyCjqQqCiUz6dSds7tDlGgmhUwa0RMPvbmQ",
   authDomain: "student-task-system-lab-d8d1f.firebaseapp.com",
-  projectId: "student-task-system-lab-d8d1f_PROJECT_ID",
+  projectId: "student-task-system-lab-d8d1f",
   storageBucket: "student-task-system-lab-d8d1f.firebasestorage.app",
   messagingSenderId: "1008731843093",
   appId: "1:1008731843093:web:b3802d2d46df394c2c3c1c"
