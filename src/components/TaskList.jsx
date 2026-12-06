@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { EditIcon, TrashIcon } from "./Icons";
-import { validateTask, TITLE_MAX, DESCRIPTION_MAX } from "../lib/validation";
+import { PrioritySelect, PriorityBadge } from "./Priority";
+import { validateTask, priorityOf, TITLE_MAX, DESCRIPTION_MAX } from "../lib/validation";
 
 const formatDate = ts => {
   if (!ts?.toDate) return "Just now";
@@ -15,12 +16,15 @@ function TaskItem({ task, busy, onToggle, onUpdate, onDelete }) {
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(task.title);
   const [description, setDescription] = useState(task.description ?? "");
+  const [priority, setPriority] = useState(priorityOf(task));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const currentPriority = priorityOf(task);
 
   const startEdit = () => {
     setTitle(task.title);
     setDescription(task.description ?? "");
+    setPriority(currentPriority);
     setError("");
     setEditing(true);
   };
@@ -32,8 +36,9 @@ function TaskItem({ task, busy, onToggle, onUpdate, onDelete }) {
       setError(problem);
       return;
     }
-    const next = { title: title.trim(), description: description.trim() };
-    if (next.title === task.title && next.description === (task.description ?? "")) {
+    const next = { title: title.trim(), description: description.trim(), priority };
+    if (next.title === task.title && next.description === (task.description ?? "")
+      && next.priority === currentPriority) {
       setEditing(false);
       return;
     }
@@ -59,6 +64,8 @@ function TaskItem({ task, busy, onToggle, onUpdate, onDelete }) {
             onChange={e => setDescription(e.target.value)} />
           {error && <p className="field-error" role="alert">{error}</p>}
           <div className="edit-actions">
+            <PrioritySelect id={`edit-priority-${task.id}`} value={priority} onChange={setPriority}
+              disabled={saving} label="Task priority" />
             <button type="button" className="btn btn-ghost" onClick={() => setEditing(false)} disabled={saving}>
               Cancel
             </button>
@@ -81,7 +88,8 @@ function TaskItem({ task, busy, onToggle, onUpdate, onDelete }) {
         {task.description && <p className="task-desc">{task.description}</p>}
         <div className="task-meta">{formatDate(task.createdAt)}</div>
       </div>
-      <span className={`badge ${task.completed ? "done" : "pending"}`}>
+      <PriorityBadge priority={currentPriority} />
+      <span className={`badge status ${task.completed ? "done" : "pending"}`}>
         {task.completed ? "Completed" : "Pending"}
       </span>
       <button className="icon-btn edit" onClick={startEdit} disabled={busy} aria-label={`Edit "${task.title}"`}>

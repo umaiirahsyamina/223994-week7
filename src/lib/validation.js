@@ -5,6 +5,14 @@ export const TITLE_MAX = 100;
 export const DESCRIPTION_MAX = 500;
 export const PASSWORD_MIN = 8;
 
+// Must match PRIORITIES in functions/index.js (the server enforces this allow-list).
+export const PRIORITIES = ["High", "Medium", "Low"]; // display order
+export const DEFAULT_PRIORITY = "Medium";
+export const PRIORITY_RANK = { High: 0, Medium: 1, Low: 2 };
+
+/** Tasks created before the priority feature have no priority field: treat them as Medium. */
+export const priorityOf = task => (PRIORITIES.includes(task.priority) ? task.priority : DEFAULT_PRIORITY);
+
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export const isValidEmail = email => EMAIL_PATTERN.test(email.trim());

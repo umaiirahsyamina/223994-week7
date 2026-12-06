@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { PlusIcon } from "./Icons";
-import { validateTask, TITLE_MAX, DESCRIPTION_MAX } from "../lib/validation";
+import { PrioritySelect } from "./Priority";
+import { validateTask, TITLE_MAX, DESCRIPTION_MAX, DEFAULT_PRIORITY } from "../lib/validation";
 
 export default function AddTaskForm({ onAdd, inputRef, idPrefix = "new" }) {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
+  const [priority, setPriority] = useState(DEFAULT_PRIORITY);
   const [showDescription, setShowDescription] = useState(false);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState("");
@@ -18,11 +20,12 @@ export default function AddTaskForm({ onAdd, inputRef, idPrefix = "new" }) {
     }
     setError("");
     setAdding(true);
-    const ok = await onAdd({ title: title.trim(), description: description.trim() });
+    const ok = await onAdd({ title: title.trim(), description: description.trim(), priority });
     setAdding(false);
     if (ok) {
       setTitle("");
       setDescription("");
+      setPriority(DEFAULT_PRIORITY);
       setShowDescription(false);
     }
   };
@@ -41,6 +44,8 @@ export default function AddTaskForm({ onAdd, inputRef, idPrefix = "new" }) {
             onChange={e => { setTitle(e.target.value); if (error) setError(""); }} />
           <span className={`counter${titleLen > TITLE_MAX - 10 ? " warn" : ""}`}>{titleLen}/{TITLE_MAX}</span>
         </div>
+        <PrioritySelect id={`${idPrefix}-priority`} value={priority} onChange={setPriority} disabled={adding}
+          label="New task priority" />
         <button className="btn btn-primary" type="submit" disabled={adding} aria-busy={adding}>
           {adding ? <><span className="spinner" /> Adding…</> : <><PlusIcon /> Add Task</>}
         </button>

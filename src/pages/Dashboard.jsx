@@ -4,17 +4,19 @@ import { collection, query, where, orderBy, onSnapshot } from "firebase/firestor
 import { auth, db } from "../firebase";
 import * as tasksApi from "../lib/tasksApi";
 import { functionErrorMessage, firestoreErrorMessage } from "../lib/errors";
-import { HomeIcon, TasksIcon, UserIcon, LogoutIcon, PlusIcon, Logo } from "../components/Icons";
+import { HomeIcon, TasksIcon, UserIcon, LogoutIcon, PlusIcon, ShieldIcon, Logo } from "../components/Icons";
 import ConfirmDialog from "../components/ConfirmDialog";
 import Overview from "../views/Overview";
 import TasksView from "../views/TasksView";
 import Profile from "../views/Profile";
+import AdminView from "../views/AdminView";
 
 const NAV = [
   ["dashboard", "Dashboard", HomeIcon],
   ["tasks", "Tasks", TasksIcon],
   ["profile", "Profile", UserIcon],
 ];
+const ADMIN_NAV = ["admin", "Admin", ShieldIcon];
 
 export default function Dashboard({ user }) {
   const [tasks, setTasks] = useState([]);
@@ -27,6 +29,7 @@ export default function Dashboard({ user }) {
   const [deleting, setDeleting] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
   const toastTimer = useRef();
   const unsubscribeRef = useRef(null);
   const taskInput = useRef();
@@ -64,6 +67,17 @@ export default function Dashboard({ user }) {
 
   useEffect(() => () => clearTimeout(toastTimer.current), []);
 
+  // Show the Admin page only if the ID token carries the custom claim admin: true.
+  // This is UI only — getAdminStats re-checks the claim on the server.
+  // forceRefresh=true picks up a claim granted since the last sign-in.
+  useEffect(() => {
+    let active = true;
+    user.getIdTokenResult(true)
+      .then(result => { if (active) setIsAdmin(result.claims.admin === true); })
+      .catch(() => { if (active) setIsAdmin(false); });
+    return () => { active = false; };
+  }, [user]);
+
   // ---- Task actions (all writes go through Cloud Functions) ----
   const markBusy = (id, on) => setBusyIds(ids => (on ? [...ids, id] : ids.filter(x => x !== id)));
 
@@ -92,7 +106,7 @@ export default function Dashboard({ user }) {
 
   const update = async (taskId, fields) => {
     try {
-      await tasksApi.updateTask(taskId, fields);
+      await tasksApi.editTask(taskId, fields);
       notify("Task updated");
       return true;
     } catch (error) {
@@ -138,6 +152,8 @@ export default function Dashboard({ user }) {
   const displayName = user.displayName || user.email || "Student";
   const initial = displayName[0].toUpperCase();
   const actions = { add, toggle, update, requestDelete, busyIds };
+  const nav = isAdmin ? [...NAV, ADMIN_NAV] : NAV;
+  const currentView = view === "admin" && !isAdmin ? "dashboard" : view;
 
   const go = v => {
     setView(v);
@@ -154,9 +170,9 @@ export default function Dashboard({ user }) {
       <aside className="sidebar">
         <div className="brand"><Logo /> <span>Task Web App</span></div>
         <nav className="side-nav" aria-label="Main">
-          {NAV.map(([key, label, Icon]) => (
-            <button key={key} className={`nav-item${view === key ? " active" : ""}`} onClick={() => go(key)}
-              aria-current={view === key ? "page" : undefined}>
+          {nav.map(([key, label, Icon]) => (
+            <button key={key} className={`nav-item${currentView === key ? " active" : ""}`} onClick={() => go(key)}
+              aria-current={currentView === key ? "page" : undefined}>
               <Icon /> <span>{label}</span>
             </button>
           ))}
@@ -184,26 +200,33 @@ export default function Dashboard({ user }) {
             <span className="spinner dark" />
             <p className="splash-text">Loading your tasks…</p>
           </div>
-        ) : view === "dashboard" ? (
+        ) : currentView === "dashboard" ? (
           <Overview name={displayName} tasks={tasks} stats={stats} actions={actions} onViewAll={() => go("tasks")} />
-        ) : view === "tasks" ? (
+        ) : currentView === "tasks" ? (
           <TasksView tasks={tasks} stats={stats} actions={actions} inputRef={taskInput} />
+        ) : currentView === "admin" ? (
+          <AdminView />
         ) : (
-          <Profile user={user} name={displayName} stats={stats} />
+          <Profile user={user} name={displayName} stats={stats} isAdmin={isAdmin} />
         )}
       </main>
 
       <nav className="bottom-nav" aria-label="Main">
-        <button className={view === "dashboard" ? "active" : ""} onClick={() => go("dashboard")}>
+        <button className={currentView === "dashboard" ? "active" : ""} onClick={() => go("dashboard")}>
           <HomeIcon /><span>Home</span>
         </button>
-        <button className={view === "tasks" ? "active" : ""} onClick={() => go("tasks")}>
+        <button className={currentView === "tasks" ? "active" : ""} onClick={() => go("tasks")}>
           <TasksIcon /><span>Tasks</span>
         </button>
         <button className="fab" onClick={quickAdd} aria-label="Add task"><PlusIcon /></button>
-        <button className={view === "profile" ? "active" : ""} onClick={() => go("profile")}>
+        <button className={currentView === "profile" ? "active" : ""} onClick={() => go("profile")}>
           <UserIcon /><span>Profile</span>
         </button>
+        {isAdmin && (
+          <button className={currentView === "admin" ? "active" : ""} onClick={() => go("admin")}>
+            <ShieldIcon /><span>Admin</span>
+          </button>
+        )}
       </nav>
 
       <ConfirmDialog open={!!pendingDelete} danger busy={deleting}

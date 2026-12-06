@@ -29,7 +29,7 @@ const SERVER_MESSAGE_CODES = new Set([
 const FUNCTION_MESSAGES = {
   "functions/unauthenticated": "Your session has expired. Please log in again.",
   "functions/not-found": "That task no longer exists.",
-  "functions/permission-denied": "You are not allowed to do that.",
+  "functions/permission-denied": "You are not allowed to do that. (Admins only.)",
   "functions/unavailable": "Network problem. Please try again.",
   "functions/deadline-exceeded": "The request timed out. Please try again.",
 };

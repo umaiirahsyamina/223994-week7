@@ -6,17 +6,20 @@
  *
  * Each function follows the same order:
  *   1. Authentication     – reject callers without a valid Firebase ID token.
- *   2. Rate limit         – max RATE_LIMIT_MAX write calls per user per minute.
- *   3. Input validation   – strict allow-list of fields, types and lengths.
- *   4. Ownership check    – inside a transaction, the task's uid must equal the
+ *   2. Authorisation      – admin-only functions also require the custom claim
+ *                           admin === true in the verified token.
+ *   3. Rate limit         – per user, per minute, separately for writes and reads.
+ *   4. Input validation   – strict allow-list of fields, types, lengths and values.
+ *   5. Ownership check    – inside a transaction, the task's uid must equal the
  *                           caller's uid (otherwise "not-found").
- *   5. Write              – the server sets uid and timestamps itself.
+ *   6. Write / read       – the server sets uid and timestamps itself.
  * Unexpected errors are logged and replaced with a generic message.
  */
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const logger = require("firebase-functions/logger");
 const { initializeApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
+const { getAuth } = require("firebase-admin/auth");
 
 initializeApp();
 const db = getFirestore();
@@ -28,9 +31,14 @@ const REGION = "asia-southeast1"; // must match getFunctions(app, REGION) in src
 
 const TITLE_MAX = 100;
 const DESCRIPTION_MAX = 500;
+const PRIORITIES = ["Low", "Medium", "High"]; // allow-list
+const DEFAULT_PRIORITY = "Medium";
 const MAX_TASKS_PER_USER = 200;
-const RATE_LIMIT_MAX = 30; // write calls…
-const RATE_LIMIT_WINDOW_MS = 60 * 1000; // …per minute, per user
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const RATE_LIMITS = {
+  write: 30, // create / toggle / edit / delete calls per user per minute
+  read: 30, // summary / admin-stats calls per user per minute
+};
 const TASK_ID_PATTERN = /^[A-Za-z0-9]{1,128}$/;
 // Control characters are rejected (newlines and tabs are allowed in descriptions only).
 /* eslint-disable no-control-regex -- matching control characters is the point here */
@@ -63,6 +71,17 @@ function requireAuth(request) {
 }
 
 /**
+ * Admin status comes ONLY from the custom claim inside the verified ID token
+ * (set by scripts/setAdmin.js with the Admin SDK). Nothing the client sends,
+ * and no Firestore document, can make someone an admin.
+ */
+function requireAdmin(request) {
+  if (request.auth?.token?.admin !== true) {
+    throw new HttpsError("permission-denied", "Admins only.");
+  }
+}
+
+/**
  * Ensures `data` is a plain object containing only allowed fields and every required one.
  * Any extra field (for example "uid", "createdAt", "completed" on create) is rejected.
  */
@@ -81,6 +100,12 @@ function checkFields(data, required, optional = []) {
       throw new HttpsError("invalid-argument", `Missing field: ${key}`);
     }
   }
+}
+
+/** For functions that take no input: allow no data or an empty object only. */
+function checkNoFields(data) {
+  if (data === null || data === undefined) return;
+  checkFields(data, []);
 }
 
 function validateTitle(value) {
@@ -112,6 +137,14 @@ function validateDescription(value) {
   return description;
 }
 
+/** Allow-list: exactly "Low", "Medium" or "High" (case-sensitive). Anything else is rejected. */
+function validatePriority(value) {
+  if (typeof value !== "string" || !PRIORITIES.includes(value)) {
+    throw new HttpsError("invalid-argument", `Priority must be one of: ${PRIORITIES.join(", ")}.`);
+  }
+  return value;
+}
+
 function validateTaskId(value) {
   if (typeof value !== "string" || !TASK_ID_PATTERN.test(value)) {
     throw new HttpsError("invalid-argument", "Invalid task ID.");
@@ -127,24 +160,26 @@ function validateCompleted(value) {
 }
 
 /**
- * Fixed-window rate limit stored in rateLimits/{uid} (unreadable by clients).
+ * Fixed-window rate limit stored in rateLimits/{uid} (unreadable by clients),
+ * with a separate counter per bucket ("write" / "read").
  * Runs in a transaction so concurrent calls cannot both slip past the limit.
  */
-async function enforceRateLimit(uid) {
+async function enforceRateLimit(uid, bucket) {
+  const max = RATE_LIMITS[bucket];
   const ref = db.collection("rateLimits").doc(uid);
   await db.runTransaction(async tx => {
     const snap = await tx.get(ref);
     const now = Date.now();
-    const data = snap.exists ? snap.data() : null;
+    const entry = snap.exists ? snap.get(bucket) : undefined;
 
-    if (!data || typeof data.windowStart !== "number" || now - data.windowStart >= RATE_LIMIT_WINDOW_MS) {
-      tx.set(ref, { windowStart: now, count: 1 });
+    if (!entry || typeof entry.windowStart !== "number" || now - entry.windowStart >= RATE_LIMIT_WINDOW_MS) {
+      tx.set(ref, { [bucket]: { windowStart: now, count: 1 } }, { merge: true });
       return;
     }
-    if (data.count >= RATE_LIMIT_MAX) {
+    if (entry.count >= max) {
       throw new HttpsError("resource-exhausted", "Too many requests. Please wait a minute and try again.");
     }
-    tx.update(ref, { count: FieldValue.increment(1) });
+    tx.set(ref, { [bucket]: { windowStart: entry.windowStart, count: entry.count + 1 } }, { merge: true });
   });
 }
 
@@ -163,15 +198,40 @@ async function getOwnedTask(tx, taskId, uid) {
 }
 
 /**
+ * Counts tasks with Firestore count() aggregation queries (no documents are
+ * downloaded, so no titles or descriptions are ever read).
+ * `base` is either the whole collection or a query already filtered by uid.
+ *
+ * Tasks created before the priority feature have no `priority` field; the app
+ * treats them as "Medium", so Medium = total - Low - High.
+ */
+async function countTasks(base) {
+  const count = async q => (await q.count().get()).data().count;
+  const [total, completed, low, high] = await Promise.all([
+    count(base),
+    count(base.where("completed", "==", true)),
+    count(base.where("priority", "==", "Low")),
+    count(base.where("priority", "==", "High")),
+  ]);
+  return {
+    total,
+    completed,
+    pending: total - completed,
+    byPriority: { Low: low, Medium: total - low - high, High: high },
+  };
+}
+
+/**
  * Wraps a handler with the shared options and error handling.
  * HttpsErrors (our own, safe messages) pass through; anything else is logged
  * server-side and the client only sees a generic "internal" error.
  */
-function secureCallable(name, handler) {
+function secureCallable(name, { bucket, adminOnly = false }, handler) {
   return onCall(CALLABLE_OPTIONS, async request => {
     try {
       const uid = requireAuth(request);
-      await enforceRateLimit(uid);
+      if (adminOnly) requireAdmin(request);
+      await enforceRateLimit(uid, bucket);
       return await handler(request.data, uid);
     } catch (error) {
       if (error instanceof HttpsError) throw error;
@@ -186,14 +246,15 @@ function secureCallable(name, handler) {
 }
 
 // ---------------------------------------------------------------------------
-// Functions
+// Task write functions
 // ---------------------------------------------------------------------------
 
-// CREATE TASK — data: { title, description? }
-exports.createTask = secureCallable("createTask", async (data, uid) => {
-  checkFields(data, ["title"], ["description"]);
+// CREATE TASK — data: { title, description?, priority? }   (priority defaults to "Medium")
+exports.createTask = secureCallable("createTask", { bucket: "write" }, async (data, uid) => {
+  checkFields(data, ["title"], ["description", "priority"]);
   const title = validateTitle(data.title);
   const description = validateDescription(data.description);
+  const priority = data.priority === undefined ? DEFAULT_PRIORITY : validatePriority(data.priority);
 
   const tasks = db.collection("tasks");
   const ref = tasks.doc(); // auto-generated alphanumeric ID
@@ -210,6 +271,7 @@ exports.createTask = secureCallable("createTask", async (data, uid) => {
       uid, // from the verified token, never from request.data
       title,
       description,
+      priority,
       completed: false,
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
@@ -221,7 +283,7 @@ exports.createTask = secureCallable("createTask", async (data, uid) => {
 
 // TOGGLE TASK — data: { taskId, completed? }
 // If `completed` is sent the task is set to that value (idempotent); otherwise it is flipped.
-exports.toggleTask = secureCallable("toggleTask", async (data, uid) => {
+exports.toggleTask = secureCallable("toggleTask", { bucket: "write" }, async (data, uid) => {
   checkFields(data, ["taskId"], ["completed"]);
   const taskId = validateTaskId(data.taskId);
   const requested = data.completed === undefined ? undefined : validateCompleted(data.completed);
@@ -236,16 +298,14 @@ exports.toggleTask = secureCallable("toggleTask", async (data, uid) => {
   return { completed };
 });
 
-// UPDATE TASK — data: { taskId, title, description? }
-// If `description` is omitted the existing description is kept.
-exports.updateTask = secureCallable("updateTask", async (data, uid) => {
-  checkFields(data, ["taskId", "title"], ["description"]);
+// EDIT TASK — data: { taskId, title, description?, priority? }
+// Omitted optional fields keep their current values.
+exports.editTask = secureCallable("editTask", { bucket: "write" }, async (data, uid) => {
+  checkFields(data, ["taskId", "title"], ["description", "priority"]);
   const taskId = validateTaskId(data.taskId);
-  const title = validateTitle(data.title);
-  const changes = { title, updatedAt: FieldValue.serverTimestamp() };
-  if (data.description !== undefined) {
-    changes.description = validateDescription(data.description);
-  }
+  const changes = { title: validateTitle(data.title), updatedAt: FieldValue.serverTimestamp() };
+  if (data.description !== undefined) changes.description = validateDescription(data.description);
+  if (data.priority !== undefined) changes.priority = validatePriority(data.priority);
 
   await db.runTransaction(async tx => {
     const { ref } = await getOwnedTask(tx, taskId, uid);
@@ -256,7 +316,7 @@ exports.updateTask = secureCallable("updateTask", async (data, uid) => {
 });
 
 // DELETE TASK — data: { taskId }
-exports.deleteTask = secureCallable("deleteTask", async (data, uid) => {
+exports.deleteTask = secureCallable("deleteTask", { bucket: "write" }, async (data, uid) => {
   checkFields(data, ["taskId"]);
   const taskId = validateTaskId(data.taskId);
 
@@ -267,3 +327,47 @@ exports.deleteTask = secureCallable("deleteTask", async (data, uid) => {
 
   return { ok: true };
 });
+
+// ---------------------------------------------------------------------------
+// Read-only summary functions
+// ---------------------------------------------------------------------------
+
+// GET TASK SUMMARY — data: none
+// Counts ONLY the caller's tasks: every query is filtered by request.auth.uid.
+// Returns { total, completed, pending, byPriority: { Low, Medium, High } }.
+exports.getTaskSummary = secureCallable("getTaskSummary", { bucket: "read" }, async (data, uid) => {
+  checkNoFields(data);
+  return countTasks(db.collection("tasks").where("uid", "==", uid));
+});
+
+// GET ADMIN STATS — data: none — admins only (custom claim admin: true).
+// Returns numbers only: no titles, descriptions, emails or uids of other students.
+exports.getAdminStats = secureCallable("getAdminStats", { bucket: "read", adminOnly: true }, async data => {
+  checkNoFields(data);
+
+  const [tasks, totalUsers] = await Promise.all([
+    countTasks(db.collection("tasks")),
+    countAuthUsers(),
+  ]);
+
+  return {
+    totalUsers,
+    totalTasks: tasks.total,
+    completed: tasks.completed,
+    pending: tasks.pending,
+    byPriority: tasks.byPriority,
+    averageTasksPerUser: totalUsers ? Math.round((tasks.total / totalUsers) * 10) / 10 : 0,
+  };
+});
+
+/** Number of registered accounts (pages through Firebase Auth, 1000 at a time). */
+async function countAuthUsers() {
+  let total = 0;
+  let pageToken;
+  do {
+    const page = await getAuth().listUsers(1000, pageToken);
+    total += page.users.length;
+    pageToken = page.pageToken;
+  } while (pageToken);
+  return total;
+}
