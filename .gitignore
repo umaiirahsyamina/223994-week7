@@ -34,3 +34,9 @@ skills-lock.json
 *-firebase-adminsdk-*.json
 firebase-debug.log
 firestore-debug.log
+
+# Local AI assistant files (not part of the app)
+.claude/
+
+# Submission archives
+*.zip
