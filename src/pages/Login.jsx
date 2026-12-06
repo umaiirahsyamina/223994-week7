@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { signInWithEmailAndPassword, createUserWithEmailAndPassword } from "firebase/auth";
 import { auth } from "../firebase";
+import { Logo } from "../components/Icons";
 
 const friendlyError = error => {
   const map = {
@@ -47,7 +48,7 @@ export default function Login() {
         <span className="blob b3" />
 
         <div className="brand">
-          <span className="brand-mark">✓</span> TaskFlow
+          <Logo /> <span>Task Web App</span>
         </div>
 
         <div>
