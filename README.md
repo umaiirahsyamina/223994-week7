@@ -1,6 +1,9 @@
+
 # Student Task Web App
 
 **SSE3308 Web Application Development: Assignment**
+
+**Live app:** <https://student-task-system-lab-d8d1f.web.app>
 
 A secure, serverless task manager for students, built with **React (Vite)** and
 **Firebase** (Authentication, Cloud Firestore and Cloud Functions).
@@ -180,7 +183,15 @@ firebase deploy --only functions,firestore:rules,firestore:indexes
   the old `updateTask` function. Answer **Yes**.
 - The composite indexes can take a few minutes to build. Check progress in
   **Firestore → Indexes**.
-- To build the front end for hosting: `npm run build` (output in `dist/`).
+- **Front end (Firebase Hosting):** build, then deploy the `dist/` folder:
+  ```bash
+  npm run build
+  firebase deploy --only hosting
+  ```
+  The site is served at <https://student-task-system-lab-d8d1f.web.app>. The
+  hosting settings in `firebase.json` send every route to `index.html` and add
+  basic security headers. The dev-only console helper (`window.__fb`) is not
+  included in this production build.
 
 ## Making an account an admin (optional)
 
