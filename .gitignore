@@ -40,3 +40,6 @@ firestore-debug.log
 
 # Submission archives
 *.zip
+
+# Firebase Hosting deploy cache
+.firebase/
