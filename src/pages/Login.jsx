@@ -2,40 +2,80 @@ import { useState } from "react";
 import { signInWithEmailAndPassword, createUserWithEmailAndPassword } from "firebase/auth";
 import { auth } from "../firebase";
 import { Logo } from "../components/Icons";
+import { authErrorMessage } from "../lib/errors";
+import { isValidEmail, PASSWORD_MIN } from "../lib/validation";
 
-const friendlyError = error => {
-  const map = {
-    "auth/invalid-credential": "Email or password is incorrect.",
-    "auth/invalid-email": "Please enter a valid email address.",
-    "auth/email-already-in-use": "An account with this email already exists.",
-    "auth/weak-password": "Password should be at least 6 characters.",
-    "auth/missing-password": "Please enter your password.",
-    "auth/too-many-requests": "Too many attempts. Please try again later.",
-  };
-  return map[error.code] || error.message;
-};
+const EMPTY = { email: "", password: "", confirm: "" };
+
+/** Client-side checks (UX only — Firebase Auth enforces the real rules). */
+function validate(mode, { email, password, confirm }) {
+  const errors = {};
+  if (!email.trim()) errors.email = "Please enter your email address.";
+  else if (!isValidEmail(email)) errors.email = "Please enter a valid email address.";
+
+  if (!password) errors.password = "Please enter your password.";
+  else if (mode === "register" && password.length < PASSWORD_MIN) {
+    errors.password = `Password must be at least ${PASSWORD_MIN} characters.`;
+  }
+
+  if (mode === "register") {
+    if (!confirm) errors.confirm = "Please confirm your password.";
+    else if (confirm !== password) errors.confirm = "Passwords do not match.";
+  }
+  return errors;
+}
+
+function Field({ id, label, error, hint, ...inputProps }) {
+  const describedBy = error ? `${id}-error` : hint ? `${id}-hint` : undefined;
+  return (
+    <div className="group">
+      <label htmlFor={id}>{label}</label>
+      <input id={id} className={`field${error ? " invalid" : ""}`} aria-invalid={!!error}
+        aria-describedby={describedBy} {...inputProps} />
+      {error
+        ? <p id={`${id}-error`} className="field-error">{error}</p>
+        : hint && <p id={`${id}-hint`} className="field-hint">{hint}</p>}
+    </div>
+  );
+}
 
 export default function Login() {
   const [mode, setMode] = useState("login");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
+  const [values, setValues] = useState(EMPTY);
+  const [fieldErrors, setFieldErrors] = useState({});
+  const [formError, setFormError] = useState("");
   const [busy, setBusy] = useState(false);
 
   const isLogin = mode === "login";
 
+  const switchMode = next => {
+    if (next === mode || busy) return;
+    setMode(next);
+    setValues(v => ({ ...EMPTY, email: v.email }));
+    setFieldErrors({});
+    setFormError("");
+  };
+
+  const update = key => e => {
+    setValues(v => ({ ...v, [key]: e.target.value }));
+    if (fieldErrors[key]) setFieldErrors(fe => ({ ...fe, [key]: undefined }));
+  };
+
   const submit = async e => {
     e.preventDefault();
-    setError("");
+    setFormError("");
+    const errors = validate(mode, values);
+    setFieldErrors(errors);
+    if (Object.keys(errors).length) return;
+
     setBusy(true);
     try {
-      if (isLogin) {
-        await signInWithEmailAndPassword(auth, email, password);
-      } else {
-        await createUserWithEmailAndPassword(auth, email, password);
-      }
+      const email = values.email.trim();
+      if (isLogin) await signInWithEmailAndPassword(auth, email, values.password);
+      else await createUserWithEmailAndPassword(auth, email, values.password);
+      // On success onAuthStateChanged in App.jsx shows the dashboard.
     } catch (err) {
-      setError(friendlyError(err));
+      setFormError(authErrorMessage(err));
       setBusy(false);
     }
   };
@@ -66,38 +106,48 @@ export default function Login() {
       </section>
 
       <section className="auth-panel">
-        <form className="auth-form" onSubmit={submit}>
+        <form className="auth-form" onSubmit={submit} noValidate>
           <h2>{isLogin ? "Welcome back 👋" : "Create your account"}</h2>
-          <p className="sub">{isLogin ? "Log in to see your tasks." : "It only takes a few seconds."}</p>
+          <p className="sub">{isLogin ? "Log in to see your tasks." : "Register with your student email."}</p>
 
-          <div className="tabs" role="tablist">
-            <button type="button" role="tab" aria-selected={isLogin} className={`tab ${isLogin ? "active" : ""}`}
-              onClick={() => { setMode("login"); setError(""); }}>
+          <div className="tabs" role="tablist" aria-label="Choose login or register">
+            <button type="button" role="tab" aria-selected={isLogin} className={`tab${isLogin ? " active" : ""}`}
+              onClick={() => switchMode("login")}>
               Login
             </button>
-            <button type="button" role="tab" aria-selected={!isLogin} className={`tab ${!isLogin ? "active" : ""}`}
-              onClick={() => { setMode("register"); setError(""); }}>
+            <button type="button" role="tab" aria-selected={!isLogin} className={`tab${!isLogin ? " active" : ""}`}
+              onClick={() => switchMode("register")}>
               Register
             </button>
           </div>
 
-          <div className="group">
-            <label htmlFor="email">Email</label>
-            <input id="email" className="field" type="email" autoComplete="email" placeholder="you@student.edu.my"
-              value={email} onChange={e => setEmail(e.target.value)} required />
-          </div>
-          <div className="group">
-            <label htmlFor="password">Password</label>
-            <input id="password" className="field" type="password" placeholder="••••••••"
-              autoComplete={isLogin ? "current-password" : "new-password"}
-              value={password} onChange={e => setPassword(e.target.value)} required />
-          </div>
+          <Field id="email" label="Email" type="email" autoComplete="email" placeholder="you@student.upm.edu.my"
+            value={values.email} onChange={update("email")} error={fieldErrors.email} disabled={busy} />
 
-          <button className="btn btn-primary" type="submit" disabled={busy}>
-            {busy ? <span className="spinner" /> : isLogin ? "Login" : "Create account"}
+          <Field id="password" label="Password" type="password" placeholder="••••••••"
+            autoComplete={isLogin ? "current-password" : "new-password"}
+            hint={isLogin ? undefined : `At least ${PASSWORD_MIN} characters.`}
+            value={values.password} onChange={update("password")} error={fieldErrors.password} disabled={busy} />
+
+          {!isLogin && (
+            <Field id="confirm" label="Confirm password" type="password" placeholder="••••••••"
+              autoComplete="new-password" value={values.confirm} onChange={update("confirm")}
+              error={fieldErrors.confirm} disabled={busy} />
+          )}
+
+          <button className="btn btn-primary" type="submit" disabled={busy} aria-busy={busy}>
+            {busy ? <><span className="spinner" /> {isLogin ? "Logging in…" : "Creating account…"}</>
+              : isLogin ? "Login" : "Create account"}
           </button>
 
-          {error && <div className="error" role="alert">{error}</div>}
+          {formError && <div className="error" role="alert">{formError}</div>}
+
+          <p className="switch-mode">
+            {isLogin ? "New here? " : "Already have an account? "}
+            <button type="button" className="link-btn" onClick={() => switchMode(isLogin ? "register" : "login")}>
+              {isLogin ? "Create an account" : "Log in"}
+            </button>
+          </p>
         </form>
       </section>
     </div>

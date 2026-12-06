@@ -28,6 +28,9 @@ export const PlusIcon = p => (
 export const TrashIcon = p => (
   <svg {...base} width="18" height="18" {...p}><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6" /></svg>
 );
+export const EditIcon = p => (
+  <svg {...base} width="18" height="18" {...p}><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
+);
 export const CheckIcon = p => (
   <svg {...base} width="16" height="16" strokeWidth="3" {...p}><path d="m5 12 5 5L20 7" /></svg>
 );

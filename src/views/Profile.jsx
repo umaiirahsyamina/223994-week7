@@ -68,16 +68,17 @@ export default function Profile({ user, name, stats }) {
             <span className="flow-icon"><CloudIcon /></span>
             <div>
               <h3>Cloud Functions</h3>
-              <p>Every create, toggle and delete runs on the server. It checks your token, validates the
-                input and confirms the task's <code>uid</code> matches yours.</p>
+              <p>Every create, toggle, edit and delete runs on the server. It checks your token, limits how
+                often you can write, validates every field, and (inside a transaction) confirms the task's{" "}
+                <code>uid</code> matches yours.</p>
             </div>
           </li>
           <li>
             <span className="flow-icon"><ShieldIcon /></span>
             <div>
               <h3>Firestore Security Rules</h3>
-              <p>You can only read tasks whose <code>uid</code> equals your own, and direct writes from the
-                browser are blocked entirely.</p>
+              <p>You can only read tasks whose <code>uid</code> equals your own. Direct writes from the
+                browser, and every other collection, are blocked entirely.</p>
             </div>
           </li>
         </ol>

@@ -1,2 +1,5 @@
 node_modules/
-*.local
+*.local.env
+.env.*
+*serviceAccount*.json
+*service-account*.json

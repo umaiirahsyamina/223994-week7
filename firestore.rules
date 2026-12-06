@@ -1,14 +1,31 @@
 rules_version = '2';
 
+// Default deny. The browser may only READ its own tasks.
+// All writes go through Cloud Functions, which use the Admin SDK and are not
+// subject to these rules.
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /tasks/{taskId} {
-      allow read: if request.auth != null
-                  && resource.data.uid == request.auth.uid;
 
-      // Client-side writes are blocked.
-      // Cloud Functions (Admin SDK) are not affected by these rules.
+    match /tasks/{taskId} {
+      // get  = read one document; list = run a query.
+      // A list query is only allowed if Firestore can prove EVERY result has
+      // uid == the caller's uid, so the client query must include
+      // where("uid", "==", user.uid).
+      allow get, list: if request.auth != null
+                       && resource.data.uid == request.auth.uid;
+
+      // No direct writes from the browser.
       allow create, update, delete: if false;
+    }
+
+    // Per-user rate-limit counters: server-only.
+    match /rateLimits/{uid} {
+      allow read, write: if false;
+    }
+
+    // Anything else: denied.
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

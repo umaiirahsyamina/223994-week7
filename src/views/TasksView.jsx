@@ -13,7 +13,9 @@ export default function TasksView({ tasks, stats, actions, inputRef }) {
   const term = search.trim().toLowerCase();
   const visible = tasks
     .filter(t => filter === "all" || (filter === "done" ? t.completed : !t.completed))
-    .filter(t => !term || t.title.toLowerCase().includes(term));
+    .filter(t => !term
+      || t.title.toLowerCase().includes(term)
+      || (t.description ?? "").toLowerCase().includes(term));
 
   const empty = term
     ? { icon: "🔍", title: "No matches", text: `No tasks contain "${search.trim()}".` }
@@ -33,7 +35,7 @@ export default function TasksView({ tasks, stats, actions, inputRef }) {
       <Stats {...stats} />
 
       <section className="panel">
-        <AddTaskForm onAdd={actions.add} inputRef={inputRef} />
+        <AddTaskForm onAdd={actions.add} inputRef={inputRef} idPrefix="tasks" />
 
         <div className="toolbar">
           <div className="filters" role="tablist" aria-label="Filter tasks">
@@ -54,8 +56,7 @@ export default function TasksView({ tasks, stats, actions, inputRef }) {
           </label>
         </div>
 
-        <TaskList tasks={visible} busyIds={actions.busyIds} onToggle={actions.toggle} onDelete={actions.remove}
-          empty={empty} />
+        <TaskList tasks={visible} actions={actions} empty={empty} />
       </section>
     </>
   );

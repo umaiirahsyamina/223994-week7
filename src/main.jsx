@@ -3,6 +3,9 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.jsx'
 
+// Dev-only console helpers for SECURITY_TESTS.md (not included in `npm run build`).
+if (import.meta.env.DEV) import('./devtools.js')
+
 createRoot(document.getElementById('root')).render(
   <StrictMode>
     <App />

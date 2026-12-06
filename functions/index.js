@@ -1,73 +1,269 @@
+/**
+ * Student Task Web App – callable Cloud Functions (2nd gen).
+ *
+ * Every task WRITE goes through one of these functions. The browser can only
+ * READ its own tasks (see firestore.rules); it can never write to Firestore.
+ *
+ * Each function follows the same order:
+ *   1. Authentication     – reject callers without a valid Firebase ID token.
+ *   2. Rate limit         – max RATE_LIMIT_MAX write calls per user per minute.
+ *   3. Input validation   – strict allow-list of fields, types and lengths.
+ *   4. Ownership check    – inside a transaction, the task's uid must equal the
+ *                           caller's uid (otherwise "not-found").
+ *   5. Write              – the server sets uid and timestamps itself.
+ * Unexpected errors are logged and replaced with a generic message.
+ */
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const logger = require("firebase-functions/logger");
 const { initializeApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 
 initializeApp();
 const db = getFirestore();
 
-// CREATE TASK
-exports.createTask = onCall({ region: "asia-southeast1" }, async (request) => {
-  if (!request.auth) {
-    throw new HttpsError("unauthenticated", "Please login first.");
-  }
-  const uid = request.auth.uid;
-  const title = request.data.title;
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+const REGION = "asia-southeast1"; // must match getFunctions(app, REGION) in src/firebase.js
 
-  if (typeof title !== "string" || !title.trim() || title.trim().length > 100) {
-    throw new HttpsError("invalid-argument", "Task title must contain 1-100 characters.");
-  }
+const TITLE_MAX = 100;
+const DESCRIPTION_MAX = 500;
+const MAX_TASKS_PER_USER = 200;
+const RATE_LIMIT_MAX = 30; // write calls…
+const RATE_LIMIT_WINDOW_MS = 60 * 1000; // …per minute, per user
+const TASK_ID_PATTERN = /^[A-Za-z0-9]{1,128}$/;
+// Control characters are rejected (newlines and tabs are allowed in descriptions only).
+/* eslint-disable no-control-regex -- matching control characters is the point here */
+const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
+const CONTROL_CHARS_EXCEPT_NEWLINE_TAB = /[\u0000-\u0008\u000B-\u001F\u007F]/;
+/* eslint-enable no-control-regex */
 
-  const doc = await db.collection("tasks").add({
-    uid,
-    title: title.trim(),
-    completed: false,
-    createdAt: FieldValue.serverTimestamp()
+const CALLABLE_OPTIONS = {
+  region: REGION,
+  maxInstances: 10,
+  // App Check is OFF by default. To turn it on:
+  //   1. Register the web app with App Check (reCAPTCHA Enterprise) in the
+  //      Firebase Console and initialise App Check in src/firebase.js
+  //      (initializeAppCheck(app, { provider: new ReCaptchaEnterpriseProvider(KEY) })).
+  //   2. Change the line below to `enforceAppCheck: true` and redeploy.
+  // Calls without a valid App Check token are then rejected before our code runs.
+  enforceAppCheck: false,
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/** Returns the caller's uid or throws "unauthenticated". The uid ONLY ever comes from the verified token. */
+function requireAuth(request) {
+  if (!request.auth || typeof request.auth.uid !== "string") {
+    throw new HttpsError("unauthenticated", "Please log in first.");
+  }
+  return request.auth.uid;
+}
+
+/**
+ * Ensures `data` is a plain object containing only allowed fields and every required one.
+ * Any extra field (for example "uid", "createdAt", "completed" on create) is rejected.
+ */
+function checkFields(data, required, optional = []) {
+  if (data === null || typeof data !== "object" || Array.isArray(data)) {
+    throw new HttpsError("invalid-argument", "Request data must be an object.");
+  }
+  const allowed = new Set([...required, ...optional]);
+  for (const key of Object.keys(data)) {
+    if (!allowed.has(key)) {
+      throw new HttpsError("invalid-argument", `Unknown field: ${key.slice(0, 40)}`);
+    }
+  }
+  for (const key of required) {
+    if (!(key in data)) {
+      throw new HttpsError("invalid-argument", `Missing field: ${key}`);
+    }
+  }
+}
+
+function validateTitle(value) {
+  if (typeof value !== "string") {
+    throw new HttpsError("invalid-argument", "Title must be text.");
+  }
+  const title = value.trim();
+  if (title.length < 1 || title.length > TITLE_MAX) {
+    throw new HttpsError("invalid-argument", `Title must contain 1-${TITLE_MAX} characters.`);
+  }
+  if (CONTROL_CHARS.test(title)) {
+    throw new HttpsError("invalid-argument", "Title contains invalid characters.");
+  }
+  return title;
+}
+
+function validateDescription(value) {
+  if (value === undefined) return "";
+  if (typeof value !== "string") {
+    throw new HttpsError("invalid-argument", "Description must be text.");
+  }
+  const description = value.trim();
+  if (description.length > DESCRIPTION_MAX) {
+    throw new HttpsError("invalid-argument", `Description must be at most ${DESCRIPTION_MAX} characters.`);
+  }
+  if (CONTROL_CHARS_EXCEPT_NEWLINE_TAB.test(description)) {
+    throw new HttpsError("invalid-argument", "Description contains invalid characters.");
+  }
+  return description;
+}
+
+function validateTaskId(value) {
+  if (typeof value !== "string" || !TASK_ID_PATTERN.test(value)) {
+    throw new HttpsError("invalid-argument", "Invalid task ID.");
+  }
+  return value;
+}
+
+function validateCompleted(value) {
+  if (typeof value !== "boolean") {
+    throw new HttpsError("invalid-argument", "Completed must be true or false.");
+  }
+  return value;
+}
+
+/**
+ * Fixed-window rate limit stored in rateLimits/{uid} (unreadable by clients).
+ * Runs in a transaction so concurrent calls cannot both slip past the limit.
+ */
+async function enforceRateLimit(uid) {
+  const ref = db.collection("rateLimits").doc(uid);
+  await db.runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    const now = Date.now();
+    const data = snap.exists ? snap.data() : null;
+
+    if (!data || typeof data.windowStart !== "number" || now - data.windowStart >= RATE_LIMIT_WINDOW_MS) {
+      tx.set(ref, { windowStart: now, count: 1 });
+      return;
+    }
+    if (data.count >= RATE_LIMIT_MAX) {
+      throw new HttpsError("resource-exhausted", "Too many requests. Please wait a minute and try again.");
+    }
+    tx.update(ref, { count: FieldValue.increment(1) });
+  });
+}
+
+/**
+ * Reads a task inside a transaction and checks the caller owns it.
+ * A missing task and someone else's task give the SAME error, so an attacker
+ * cannot learn whether another user's task ID exists.
+ */
+async function getOwnedTask(tx, taskId, uid) {
+  const ref = db.collection("tasks").doc(taskId);
+  const snap = await tx.get(ref);
+  if (!snap.exists || snap.get("uid") !== uid) {
+    throw new HttpsError("not-found", "Task not found.");
+  }
+  return { ref, snap };
+}
+
+/**
+ * Wraps a handler with the shared options and error handling.
+ * HttpsErrors (our own, safe messages) pass through; anything else is logged
+ * server-side and the client only sees a generic "internal" error.
+ */
+function secureCallable(name, handler) {
+  return onCall(CALLABLE_OPTIONS, async request => {
+    try {
+      const uid = requireAuth(request);
+      await enforceRateLimit(uid);
+      return await handler(request.data, uid);
+    } catch (error) {
+      if (error instanceof HttpsError) throw error;
+      logger.error(`${name} failed`, {
+        uid: request.auth?.uid ?? null,
+        message: error?.message,
+        stack: error?.stack,
+      });
+      throw new HttpsError("internal", "Something went wrong.");
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Functions
+// ---------------------------------------------------------------------------
+
+// CREATE TASK — data: { title, description? }
+exports.createTask = secureCallable("createTask", async (data, uid) => {
+  checkFields(data, ["title"], ["description"]);
+  const title = validateTitle(data.title);
+  const description = validateDescription(data.description);
+
+  const tasks = db.collection("tasks");
+  const ref = tasks.doc(); // auto-generated alphanumeric ID
+
+  await db.runTransaction(async tx => {
+    const countSnap = await tx.get(tasks.where("uid", "==", uid).count());
+    if (countSnap.data().count >= MAX_TASKS_PER_USER) {
+      throw new HttpsError(
+        "resource-exhausted",
+        `You can have at most ${MAX_TASKS_PER_USER} tasks. Delete some before adding more.`
+      );
+    }
+    tx.create(ref, {
+      uid, // from the verified token, never from request.data
+      title,
+      description,
+      completed: false,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
   });
 
-  return { success: true, message: "Task created successfully!", taskId: doc.id };
+  return { id: ref.id };
 });
 
-// TOGGLE TASK STATUS
-exports.toggleTask = onCall({ region: "asia-southeast1" }, async (request) => {
-  if (!request.auth) {
-    throw new HttpsError("unauthenticated", "Please login first.");
-  }
-  const uid = request.auth.uid;
-  const taskId = request.data.taskId;
+// TOGGLE TASK — data: { taskId, completed? }
+// If `completed` is sent the task is set to that value (idempotent); otherwise it is flipped.
+exports.toggleTask = secureCallable("toggleTask", async (data, uid) => {
+  checkFields(data, ["taskId"], ["completed"]);
+  const taskId = validateTaskId(data.taskId);
+  const requested = data.completed === undefined ? undefined : validateCompleted(data.completed);
 
-  if (typeof taskId !== "string" || !taskId.trim()) {
-    throw new HttpsError("invalid-argument", "Invalid task ID.");
-  }
+  const completed = await db.runTransaction(async tx => {
+    const { ref, snap } = await getOwnedTask(tx, taskId, uid);
+    const next = requested ?? !snap.get("completed");
+    tx.update(ref, { completed: next, updatedAt: FieldValue.serverTimestamp() });
+    return next;
+  });
 
-  const ref = db.collection("tasks").doc(taskId);
-  const doc = await ref.get();
-  if (!doc.exists || doc.data().uid !== uid) {
-    throw new HttpsError("not-found", "Task not found.");
-  }
-
-  const newStatus = !doc.data().completed;
-  await ref.update({ completed: newStatus });
-  return { success: true, completed: newStatus };
+  return { completed };
 });
 
-// DELETE TASK
-exports.deleteTask = onCall({ region: "asia-southeast1" }, async (request) => {
-  if (!request.auth) {
-    throw new HttpsError("unauthenticated", "Please login first.");
-  }
-  const uid = request.auth.uid;
-  const taskId = request.data.taskId;
-
-  if (typeof taskId !== "string" || !taskId.trim()) {
-    throw new HttpsError("invalid-argument", "Invalid task ID.");
-  }
-
-  const ref = db.collection("tasks").doc(taskId);
-  const doc = await ref.get();
-  if (!doc.exists || doc.data().uid !== uid) {
-    throw new HttpsError("not-found", "Task not found.");
+// UPDATE TASK — data: { taskId, title, description? }
+// If `description` is omitted the existing description is kept.
+exports.updateTask = secureCallable("updateTask", async (data, uid) => {
+  checkFields(data, ["taskId", "title"], ["description"]);
+  const taskId = validateTaskId(data.taskId);
+  const title = validateTitle(data.title);
+  const changes = { title, updatedAt: FieldValue.serverTimestamp() };
+  if (data.description !== undefined) {
+    changes.description = validateDescription(data.description);
   }
 
-  await ref.delete();
-  return { success: true, message: "Task deleted successfully!" };
+  await db.runTransaction(async tx => {
+    const { ref } = await getOwnedTask(tx, taskId, uid);
+    tx.update(ref, changes);
+  });
+
+  return { ok: true };
+});
+
+// DELETE TASK — data: { taskId }
+exports.deleteTask = secureCallable("deleteTask", async (data, uid) => {
+  checkFields(data, ["taskId"]);
+  const taskId = validateTaskId(data.taskId);
+
+  await db.runTransaction(async tx => {
+    const { ref } = await getOwnedTask(tx, taskId, uid);
+    tx.delete(ref);
+  });
+
+  return { ok: true };
 });

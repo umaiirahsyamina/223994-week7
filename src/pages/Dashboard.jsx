@@ -1,9 +1,11 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { signOut } from "firebase/auth";
-import { collection, query, where, onSnapshot } from "firebase/firestore";
-import { httpsCallable } from "firebase/functions";
-import { auth, db, functions } from "../firebase";
+import { collection, query, where, orderBy, onSnapshot } from "firebase/firestore";
+import { auth, db } from "../firebase";
+import * as tasksApi from "../lib/tasksApi";
+import { functionErrorMessage, firestoreErrorMessage } from "../lib/errors";
 import { HomeIcon, TasksIcon, UserIcon, LogoutIcon, PlusIcon, Logo } from "../components/Icons";
+import ConfirmDialog from "../components/ConfirmDialog";
 import Overview from "../views/Overview";
 import TasksView from "../views/TasksView";
 import Profile from "../views/Profile";
@@ -17,79 +19,125 @@ const NAV = [
 export default function Dashboard({ user }) {
   const [tasks, setTasks] = useState([]);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const [view, setView] = useState("dashboard");
   const [busyIds, setBusyIds] = useState([]);
   const [toast, setToast] = useState(null);
+  const [pendingDelete, setPendingDelete] = useState(null); // task awaiting confirmation
+  const [deleting, setDeleting] = useState(false);
+  const [confirmLogout, setConfirmLogout] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const toastTimer = useRef();
+  const unsubscribeRef = useRef(null);
   const taskInput = useRef();
 
-  const notify = (message, type = "info") => {
+  const notify = useCallback((message, type = "success") => {
     clearTimeout(toastTimer.current);
-    setToast({ message, type });
-    toastTimer.current = setTimeout(() => setToast(null), 3000);
-  };
+    setToast({ message, type, key: Date.now() });
+    toastTimer.current = setTimeout(() => setToast(null), 3500);
+  }, []);
 
-  // Read only this user's tasks in real time
+  // Real-time listener for ONLY this user's tasks, newest first.
+  // The where("uid", "==", user.uid) filter is required by firestore.rules.
+  // Uses the composite index (uid ASC, createdAt DESC) in firestore.indexes.json.
   useEffect(() => {
-    const q = query(collection(db, "tasks"), where("uid", "==", user.uid));
-    return onSnapshot(q, snapshot => {
+    const q = query(
+      collection(db, "tasks"),
+      where("uid", "==", user.uid),
+      orderBy("createdAt", "desc")
+    );
+    const unsubscribe = onSnapshot(q, snapshot => {
       setTasks(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+      setLoadError("");
       setLoaded(true);
     }, error => {
-      console.error("Task listener error:", error);
+      console.error("Task listener error:", error.code);
+      setLoadError(firestoreErrorMessage(error));
       setLoaded(true);
-      notify("Unable to load tasks.", "error");
     });
+    unsubscribeRef.current = unsubscribe;
+    return () => {
+      unsubscribe();
+      unsubscribeRef.current = null;
+    };
   }, [user.uid]);
 
   useEffect(() => () => clearTimeout(toastTimer.current), []);
 
-  const add = async title => {
+  // ---- Task actions (all writes go through Cloud Functions) ----
+  const markBusy = (id, on) => setBusyIds(ids => (on ? [...ids, id] : ids.filter(x => x !== id)));
+
+  const add = async fields => {
     try {
-      await httpsCallable(functions, "createTask")({ title });
+      await tasksApi.createTask(fields);
       notify("Task added");
       return true;
     } catch (error) {
-      notify(error.message, "error");
+      notify(functionErrorMessage(error), "error");
       return false;
     }
   };
 
-  const withBusy = async (taskId, fn) => {
-    setBusyIds(ids => [...ids, taskId]);
+  const toggle = async task => {
+    markBusy(task.id, true);
     try {
-      await fn();
+      const { completed } = await tasksApi.setTaskCompleted(task.id, !task.completed);
+      notify(completed ? "Marked as complete" : "Marked as incomplete");
     } catch (error) {
-      notify(error.message, "error");
+      notify(functionErrorMessage(error), "error");
     } finally {
-      setBusyIds(ids => ids.filter(id => id !== taskId));
+      markBusy(task.id, false);
     }
   };
 
-  const toggle = taskId =>
-    withBusy(taskId, () => httpsCallable(functions, "toggleTask")({ taskId }));
+  const update = async (taskId, fields) => {
+    try {
+      await tasksApi.updateTask(taskId, fields);
+      notify("Task updated");
+      return true;
+    } catch (error) {
+      notify(functionErrorMessage(error), "error");
+      return false;
+    }
+  };
 
-  const remove = taskId => {
-    const task = tasks.find(t => t.id === taskId);
-    if (!window.confirm(`Delete "${task?.title ?? "this task"}"?`)) return;
-    return withBusy(taskId, async () => {
-      await httpsCallable(functions, "deleteTask")({ taskId });
+  const requestDelete = task => setPendingDelete(task);
+
+  const confirmDelete = async () => {
+    const task = pendingDelete;
+    setDeleting(true);
+    markBusy(task.id, true);
+    try {
+      await tasksApi.deleteTask(task.id);
       notify("Task deleted");
-    });
+      setPendingDelete(null);
+    } catch (error) {
+      notify(functionErrorMessage(error), "error");
+    } finally {
+      setDeleting(false);
+      markBusy(task.id, false);
+    }
   };
 
-  const logout = () => {
-    if (window.confirm("Log out of Task Web App?")) signOut(auth);
+  const logout = async () => {
+    setLoggingOut(true);
+    // Stop listening BEFORE signing out so the listener never fires without auth.
+    unsubscribeRef.current?.();
+    unsubscribeRef.current = null;
+    try {
+      await signOut(auth);
+    } catch {
+      setLoggingOut(false);
+      setConfirmLogout(false);
+      notify("Could not log out. Please try again.", "error");
+    }
   };
 
-  // Pending first, then newest first
-  const sorted = [...tasks].sort((a, b) =>
-    (a.completed - b.completed) || ((b.createdAt?.seconds ?? Infinity) - (a.createdAt?.seconds ?? Infinity))
-  );
   const done = tasks.filter(t => t.completed).length;
   const stats = { total: tasks.length, done, pending: tasks.length - done };
-  const name = user.email?.split("@")[0] ?? "Student";
-  const actions = { add, toggle, remove, busyIds };
+  const displayName = user.displayName || user.email || "Student";
+  const initial = displayName[0].toUpperCase();
+  const actions = { add, toggle, update, requestDelete, busyIds };
 
   const go = v => {
     setView(v);
@@ -105,7 +153,7 @@ export default function Dashboard({ user }) {
     <div className="shell">
       <aside className="sidebar">
         <div className="brand"><Logo /> <span>Task Web App</span></div>
-        <nav className="side-nav">
+        <nav className="side-nav" aria-label="Main">
           {NAV.map(([key, label, Icon]) => (
             <button key={key} className={`nav-item${view === key ? " active" : ""}`} onClick={() => go(key)}
               aria-current={view === key ? "page" : undefined}>
@@ -115,27 +163,33 @@ export default function Dashboard({ user }) {
         </nav>
         <div className="side-foot">
           <div className="side-user">
-            <span className="avatar" aria-hidden="true">{name[0].toUpperCase()}</span>
+            <span className="avatar" aria-hidden="true">{initial}</span>
             <span className="side-email">{user.email}</span>
           </div>
-          <button className="nav-item" onClick={logout}><LogoutIcon /> <span>Logout</span></button>
+          <button className="nav-item" onClick={() => setConfirmLogout(true)}><LogoutIcon /> <span>Logout</span></button>
         </div>
       </aside>
 
       <div className="mobile-top">
         <div className="brand"><Logo /> <span>Task Web App</span></div>
-        <button className="icon-btn on-dark" onClick={logout} aria-label="Logout"><LogoutIcon /></button>
+        <button className="icon-btn on-dark" onClick={() => setConfirmLogout(true)} aria-label="Logout">
+          <LogoutIcon />
+        </button>
       </div>
 
       <main className="main">
+        {loadError && <div className="error banner" role="alert">{loadError}</div>}
         {!loaded ? (
-          <div className="splash inline"><span className="spinner dark" /></div>
+          <div className="splash inline" role="status">
+            <span className="spinner dark" />
+            <p className="splash-text">Loading your tasks…</p>
+          </div>
         ) : view === "dashboard" ? (
-          <Overview name={name} tasks={sorted} stats={stats} actions={actions} onViewAll={() => go("tasks")} />
+          <Overview name={displayName} tasks={tasks} stats={stats} actions={actions} onViewAll={() => go("tasks")} />
         ) : view === "tasks" ? (
-          <TasksView tasks={sorted} stats={stats} actions={actions} inputRef={taskInput} />
+          <TasksView tasks={tasks} stats={stats} actions={actions} inputRef={taskInput} />
         ) : (
-          <Profile user={user} name={name} stats={stats} />
+          <Profile user={user} name={displayName} stats={stats} />
         )}
       </main>
 
@@ -152,7 +206,22 @@ export default function Dashboard({ user }) {
         </button>
       </nav>
 
-      {toast && <div className={`toast ${toast.type}`} role="status">{toast.message}</div>}
+      <ConfirmDialog open={!!pendingDelete} danger busy={deleting}
+        title="Delete task?"
+        message={pendingDelete ? `"${pendingDelete.title}" will be permanently deleted.` : ""}
+        confirmLabel="Delete" busyLabel="Deleting…"
+        onConfirm={confirmDelete} onCancel={() => setPendingDelete(null)} />
+
+      <ConfirmDialog open={confirmLogout} busy={loggingOut}
+        title="Log out?" message="You will need to log in again to see your tasks."
+        confirmLabel="Logout" busyLabel="Logging out…"
+        onConfirm={logout} onCancel={() => setConfirmLogout(false)} />
+
+      {toast && (
+        <div key={toast.key} className={`toast ${toast.type}`} role={toast.type === "error" ? "alert" : "status"}>
+          {toast.message}
+        </div>
+      )}
     </div>
   );
 }
